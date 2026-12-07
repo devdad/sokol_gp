@@ -1760,7 +1760,7 @@ void sgp_setup(const sgp_desc* desc) {
     memset(&vertex_buf_desc, 0, sizeof(sg_buffer_desc));
     vertex_buf_desc.size = (size_t)(_sgp.num_vertices * sizeof(sgp_vertex));
     vertex_buf_desc.usage.vertex_buffer = true;
-    vertex_buf_desc.usage.stream_update = true;
+    vertex_buf_desc.usage.write_transient = true;   /* GX: sokol_gfx 2026-10 (was stream_update) */
 
     _sgp.vertex_buf = sg_make_buffer(&vertex_buf_desc);
     if (sg_query_buffer_state(_sgp.vertex_buf) != SG_RESOURCESTATE_VALID) {
@@ -1778,8 +1778,8 @@ void sgp_setup(const sgp_desc* desc) {
     white_img_desc.width = 2;
     white_img_desc.height = 2;
     white_img_desc.pixel_format = SG_PIXELFORMAT_RGBA8;
-    white_img_desc.data.mip_levels[0].ptr = pixels;
-    white_img_desc.data.mip_levels[0].size = sizeof(pixels);
+    white_img_desc.data.ptr = pixels;           /* GX: sokol_gfx 2026-10 (was data.mip_levels[0]) */
+    white_img_desc.data.size = sizeof(pixels);
     white_img_desc.label = "sgp-white-texture";
     _sgp.white_img = sg_make_image(&white_img_desc);
     if (sg_query_image_state(_sgp.white_img) != SG_RESOURCESTATE_VALID) {
@@ -2009,11 +2009,17 @@ void sgp_flush(void) {
     uint32_t base_vertex = _sgp.state._base_vertex;
     uint32_t num_vertices = (end_vertex - base_vertex) * sizeof(sgp_vertex);
     sg_range vertex_range = {&_sgp.vertices[base_vertex], num_vertices};
-    int offset = sg_append_buffer(_sgp.vertex_buf, &vertex_range);
-    if (sg_query_buffer_overflow(_sgp.vertex_buf)) {
-        _sgp_set_error(SGP_ERROR_VERTICES_OVERFLOW);
-        return;
-    }
+    /* GX: sokol_gfx 2026-10 dropped sg_append_buffer: a transient write at the
+       same offset. Only until the buffer is first bound in the frame, so one
+       sgp_flush per frame (the vertices are within the buffer by construction). */
+    int offset = (int)(base_vertex * sizeof(sgp_vertex));
+    sg_write_buffer_desc vertex_write;
+    memset(&vertex_write, 0, sizeof(vertex_write));
+    vertex_write.src.data = vertex_range;
+    vertex_write.dst.buffer = _sgp.vertex_buf;
+    vertex_write.dst.offset = (size_t)offset;
+    vertex_write.size = vertex_range.size;
+    sg_write_buffer_transient(&vertex_write);
 
     uint32_t cur_pip_id = _SGP_IMPOSSIBLE_ID;
     uint32_t cur_uniform_index = _SGP_IMPOSSIBLE_ID;
