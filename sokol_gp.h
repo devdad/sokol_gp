@@ -532,6 +532,7 @@ typedef struct sgp_uniform {
 typedef struct sgp_textures_uniform {
     uint32_t count;
     sg_image images[SGP_TEXTURE_SLOTS];
+    sg_view views[SGP_TEXTURE_SLOTS];
     sg_sampler samplers[SGP_TEXTURE_SLOTS];
 } sgp_textures_uniform;
 
@@ -727,6 +728,7 @@ typedef struct _sgp_context {
     sg_shader shader;
     sg_buffer vertex_buf;
     sg_image white_img;
+    sg_view white_view;
     sg_sampler nearest_smp;
     sg_pipeline pipelines[_SG_PRIMITIVETYPE_NUM * _SGP_BLENDMODE_NUM];
 
@@ -1638,20 +1640,20 @@ static sg_shader _sgp_make_common_shader(void) {
     sg_backend backend = sg_query_backend();
     sg_shader_desc desc;
     memset(&desc, 0, sizeof(desc));
-    desc.images[0].stage = SG_SHADERSTAGE_FRAGMENT;
-    desc.images[0].multisampled = false;
-    desc.images[0].image_type = SG_IMAGETYPE_2D;
-    desc.images[0].sample_type = SG_IMAGESAMPLETYPE_FLOAT;
+    desc.views[0].texture.stage = SG_SHADERSTAGE_FRAGMENT;
+    desc.views[0].texture.multisampled = false;
+    desc.views[0].texture.image_type = SG_IMAGETYPE_2D;
+    desc.views[0].texture.sample_type = SG_IMAGESAMPLETYPE_FLOAT;
     desc.samplers[0].stage = SG_SHADERSTAGE_FRAGMENT;
     desc.samplers[0].sampler_type = SG_SAMPLERTYPE_FILTERING;
-    desc.image_sampler_pairs[0].stage = SG_SHADERSTAGE_FRAGMENT;
-    desc.image_sampler_pairs[0].image_slot = 0;
-    desc.image_sampler_pairs[0].sampler_slot = 0;
+    desc.texture_sampler_pairs[0].stage = SG_SHADERSTAGE_FRAGMENT;
+    desc.texture_sampler_pairs[0].view_slot = 0;
+    desc.texture_sampler_pairs[0].sampler_slot = 0;
 
     // GLCORE / GLES3 only
     desc.attrs[SGP_VS_ATTR_COORD].glsl_name = "coord";
     desc.attrs[SGP_VS_ATTR_COLOR].glsl_name = "color";
-    desc.image_sampler_pairs[0].glsl_name = "iTexChannel0_iSmpChannel0";
+    desc.texture_sampler_pairs[0].glsl_name = "iTexChannel0_iSmpChannel0";
 
     // D3D11 only
     desc.attrs[SGP_VS_ATTR_COORD].hlsl_sem_name = "TEXCOORD";
@@ -1757,8 +1759,8 @@ void sgp_setup(const sgp_desc* desc) {
     sg_buffer_desc vertex_buf_desc;
     memset(&vertex_buf_desc, 0, sizeof(sg_buffer_desc));
     vertex_buf_desc.size = (size_t)(_sgp.num_vertices * sizeof(sgp_vertex));
-    vertex_buf_desc.type = SG_BUFFERTYPE_VERTEXBUFFER;
-    vertex_buf_desc.usage = SG_USAGE_STREAM;
+    vertex_buf_desc.usage.vertex_buffer = true;
+    vertex_buf_desc.usage.stream_update = true;
 
     _sgp.vertex_buf = sg_make_buffer(&vertex_buf_desc);
     if (sg_query_buffer_state(_sgp.vertex_buf) != SG_RESOURCESTATE_VALID) {
@@ -1776,8 +1778,8 @@ void sgp_setup(const sgp_desc* desc) {
     white_img_desc.width = 2;
     white_img_desc.height = 2;
     white_img_desc.pixel_format = SG_PIXELFORMAT_RGBA8;
-    white_img_desc.data.subimage[0][0].ptr = pixels;
-    white_img_desc.data.subimage[0][0].size = sizeof(pixels);
+    white_img_desc.data.mip_levels[0].ptr = pixels;
+    white_img_desc.data.mip_levels[0].size = sizeof(pixels);
     white_img_desc.label = "sgp-white-texture";
     _sgp.white_img = sg_make_image(&white_img_desc);
     if (sg_query_image_state(_sgp.white_img) != SG_RESOURCESTATE_VALID) {
@@ -1785,6 +1787,13 @@ void sgp_setup(const sgp_desc* desc) {
         _sgp_set_error(SGP_ERROR_MAKE_WHITE_IMAGE_FAILED);
         return;
     }
+
+    // create view for white texture
+    sg_view_desc white_view_desc;
+    memset(&white_view_desc, 0, sizeof(sg_view_desc));
+    white_view_desc.texture.image = _sgp.white_img;
+    white_view_desc.label = "sgp-white-view";
+    _sgp.white_view = sg_make_view(&white_view_desc);
 
     // create nearest sampler
     sg_sampler_desc nearest_smp_desc;
@@ -1850,6 +1859,9 @@ void sgp_shutdown(void) {
     }
     if (_sgp.vertex_buf.id != SG_INVALID_ID) {
         sg_destroy_buffer(_sgp.vertex_buf);
+    }
+    if (_sgp.white_view.id != SG_INVALID_ID) {
+        sg_destroy_view(_sgp.white_view);
     }
     if (_sgp.white_img.id != SG_INVALID_ID) {
         sg_destroy_image(_sgp.white_img);
@@ -1960,10 +1972,13 @@ void sgp_begin(int width, int height) {
 
     _sgp.state.textures.count = 1;
     _sgp.state.textures.images[0] = _sgp.white_img;
+    _sgp.state.textures.views[0] = _sgp.white_view;
     _sgp.state.textures.samplers[0] = _sgp.nearest_smp;
     sg_image img = {SG_INVALID_ID};
+    sg_view inv_view = {SG_INVALID_ID};
     for (int i=1;i<SGP_TEXTURE_SLOTS;++i) {
         _sgp.state.textures.images[i] = img;
+        _sgp.state.textures.views[i] = inv_view;
         _sgp.state.textures.samplers[i] = _sgp.nearest_smp;
     }
 }
@@ -2045,17 +2060,19 @@ void sgp_flush(void) {
                 // bindings
                 for (uint32_t j=0;j<SGP_TEXTURE_SLOTS;++j) {
                     uint32_t img_id = SG_INVALID_ID;
+                    uint32_t view_id = SG_INVALID_ID;
                     uint32_t smp_id = SG_INVALID_ID;
                     if (j < args->textures.count) {
                         img_id = args->textures.images[j].id;
                         if (img_id != SG_INVALID_ID) {
+                            view_id = args->textures.views[j].id;
                             smp_id = args->textures.samplers[j].id;
                         }
                     }
                     if (cur_imgs_id[j] != img_id) {
                         // when an image binding change we need to re-apply bindings
                         cur_imgs_id[j] = img_id;
-                        bind.images[j].id = img_id;
+                        bind.views[j].id = view_id;
                         bind.samplers[j].id = smp_id;
                         apply_bindings = true;
                     }
@@ -2296,7 +2313,28 @@ void sgp_set_image(int channel, sg_image image) {
         return;
     }
 
+    // destroy old view if it exists and is not the white view
+    if (_sgp.state.textures.views[channel].id != SG_INVALID_ID &&
+        _sgp.state.textures.views[channel].id != _sgp.white_view.id) {
+        sg_destroy_view(_sgp.state.textures.views[channel]);
+    }
+
     _sgp.state.textures.images[channel] = image;
+
+    // create a view for the new image
+    if (image.id != SG_INVALID_ID) {
+        if (image.id == _sgp.white_img.id) {
+            _sgp.state.textures.views[channel] = _sgp.white_view;
+        } else {
+            sg_view_desc vdesc;
+            memset(&vdesc, 0, sizeof(sg_view_desc));
+            vdesc.texture.image = image;
+            _sgp.state.textures.views[channel] = sg_make_view(&vdesc);
+        }
+    } else {
+        sg_view inv_view = {SG_INVALID_ID};
+        _sgp.state.textures.views[channel] = inv_view;
+    }
 
     // recalculate textures count
     int textures_count = (int)_sgp.state.textures.count;
@@ -2916,7 +2954,7 @@ void sgp_draw_filled_rect(float x, float y, float w, float h) {
 }
 
 static sgp_isize _sgp_query_image_size(sg_image img_id) {
-    const _sg_image_t* img = _sg_lookup_image(&_sg.pools, img_id.id);
+    const _sg_image_t* img = _sg_lookup_image(img_id.id);
     SOKOL_ASSERT(img);
     sgp_isize size = {img ? img->cmn.width : 0, img ? img->cmn.height : 0};
     return size;
